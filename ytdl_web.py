@@ -2,18 +2,23 @@
 
 Stdlib-only server: run it, and it opens http://127.0.0.1:<port> in your browser.
 """
+import hashlib
 import importlib
 import importlib.util
 import json
+import logging
+import logging.handlers
 import os
 import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import threading
+import time
 import urllib.request
 import webbrowser
 import zipfile
@@ -23,6 +28,7 @@ from urllib.parse import urlparse
 
 APP_HOME = Path.home() / ".ytdl_menu"
 TOOLS = APP_HOME / "tools"
+VENDOR_DIR = APP_HOME / "vendor"
 DEFAULT_DIR = Path.home() / "Downloads" / "yt-dlp"
 EXE = ".exe" if os.name == "nt" else ""
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -33,7 +39,145 @@ ARIA2_WIN_URL = (
     "https://github.com/aria2/aria2/releases/download/release-1.37.0/"
     "aria2-1.37.0-win-64bit-build1.zip"
 )
+# Optional pin. Get it with:  (Get-FileHash .\aria2-1.37.0-win-64bit-build1.zip).Hash
+# If empty, the digest GitHub publishes for the release asset is used instead.
+ARIA2_WIN_SHA256 = ""
+
+# Frontend libraries are downloaded once into VENDOR_DIR and served locally, so the page
+# never loads third-party scripts (which could read the session token).
+VENDOR = {
+    "tailwind.js": "https://cdn.tailwindcss.com/3.4.17",
+    "lucide.js": "https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js",
+}
+# Optional pins: {"tailwind.js": "<sha256 hex>", ...}. Verified on download and on every start.
+VENDOR_SHA256: dict[str, str] = {}
+
+MAX_BODY = 1_000_000      # max HTTP request body (bytes)
+MAX_TEXT = 200_000        # max pasted text for "add"
+MAX_QUEUE = 500           # max items in the queue
 TOKEN = secrets.token_urlsafe(24)
+
+DEFAULT_CFG = {"dir": str(DEFAULT_DIR), "container": "mkv", "aria": True, "conn": 16}
+CONFIG_FILE = APP_HOME / "config.json"
+LOG_FILE = APP_HOME / "logs" / "batchy.log"
+log = logging.getLogger("batchy")
+
+
+def setup_logging() -> None:
+    """File log (DEBUG, rotated) plus a quiet console (warnings and errors only)."""
+    if log.handlers:
+        return
+    log.setLevel(logging.DEBUG)
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(fh)
+    except OSError:
+        pass
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.WARNING)
+    ch.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    log.addHandler(ch)
+
+
+def clean_cfg(data: dict) -> dict:
+    """Keep only valid settings from untrusted input (UI requests or the config file)."""
+    out: dict = {}
+    d = data.get("dir")
+    if isinstance(d, str) and 0 < len(d.strip()) <= 1024:
+        out["dir"] = d.strip()
+    if data.get("container") in ("mkv", "mp4"):
+        out["container"] = data["container"]
+    if isinstance(data.get("aria"), bool):
+        out["aria"] = data["aria"]
+    c = data.get("conn")
+    if isinstance(c, int) and not isinstance(c, bool):
+        out["conn"] = max(1, min(16, c))
+    return out
+
+
+def load_config() -> dict:
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return clean_cfg(data)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        log.warning("Ignoring unreadable config %s: %s", CONFIG_FILE, e)
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    """Atomic write: an interrupted save can't leave a half-written config."""
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_FILE)
+    except OSError as e:
+        log.warning("Could not save settings: %s", e)
+
+
+# ---- error classification --------------------------------------------------- #
+# (category, substrings to look for in the lower-cased message, friendly text)
+_ERROR_RULES: list[tuple[str, tuple[str, ...], str]] = [
+    ("unsupported", ("unsupported url",), "This link or website isn't supported."),
+    ("age", ("age-restricted", "age restricted", "confirm your age"),
+     "Age-restricted: a signed-in account is required."),
+    ("bot", ("sign in to confirm",), "The site wants proof you're not a bot. Try again later or update yt-dlp."),
+    ("private", ("private video", "login required", "log in", "sign in", "members-only", "members only",
+                 "registered users", "requires authentication"),
+     "This video needs a login (private or members-only)."),
+    ("geo", ("not available in your country", "geo restrict", "geo-restrict", "in your country"),
+     "This video isn't available in your region."),
+    ("unavailable", ("video unavailable", "video is not available", "has been removed", "no longer available",
+                     "copyright", "does not exist", "http error 404"),
+     "The video is unavailable or was removed."),
+    ("js", ("javascript runtime", "js runtime", "n challenge", "nsig", "jsinterp"),
+     "A JavaScript runtime (Deno or Node.js) is needed and wasn't found or didn't work."),
+    ("ffmpeg", ("ffmpeg",), "FFmpeg is missing or failed while merging/converting."),
+    ("disk", ("no space left", "errno 28", "permission denied", "errno 13", "access is denied"),
+     "Can't write to the download folder (disk full or no permission)."),
+    ("http", ("http error",), ""),
+    ("aria2", ("aria2c", "aria2"), "The aria2c downloader failed."),
+    ("network", ("timed out", "timeout", "connection", "getaddrinfo", "network is unreachable",
+                 "temporary failure", "name resolution", "ssl:", "sslerror", "unable to download"),
+     "Network problem. Check your connection and retry."),
+]
+# Errors about the video/site itself: retrying with another downloader won't help.
+DEFINITIVE_ERRORS = {"unsupported", "age", "bot", "private", "geo", "unavailable", "js", "ffmpeg", "disk"}
+
+
+def classify_error(raw: str) -> tuple[str, str]:
+    t = raw.lower()
+    for cat, needles, msg in _ERROR_RULES:
+        if any(n in t for n in needles):
+            if cat == "http":
+                m = re.search(r"http error (\d{3})", t)
+                code = m.group(1) if m else "?"
+                if code == "429":
+                    return cat, "Too many requests (HTTP 429). Wait a while and retry."
+                if code == "403":
+                    return cat, "Access denied (HTTP 403). Try updating yt-dlp or retry later."
+                return cat, f"The site returned an error (HTTP {code})."
+            return cat, msg
+    first = (raw.splitlines() or ["Failed"])[0].strip()
+    return "unknown", (first or "Failed")[:200]
+
+
+class YtdlLogger:
+    """Routes yt-dlp's own messages to the log file instead of the console."""
+
+    def _w(self, level: str, m) -> None:
+        log.debug("yt-dlp %s: %s", level, ANSI_RE.sub("", str(m)))
+
+    def debug(self, m): self._w("debug", m)
+    def info(self, m): self._w("info", m)
+    def warning(self, m): self._w("warning", m)
+    def error(self, m): self._w("error", m)
 
 
 # --------------------------------------------------------------------------- #
@@ -48,6 +192,33 @@ def pip_install(*packages: str) -> bool:
     if run_quiet(cmd).returncode == 0:
         return True
     return run_quiet(cmd + ["--user", "--break-system-packages"]).returncode == 0
+
+
+def ensure_psutil() -> None:
+    """Best-effort: used only so Stop/Quit can kill aria2c/ffmpeg child processes."""
+    if importlib.util.find_spec("psutil") is None:
+        pip_install("psutil")
+        importlib.invalidate_caches()
+
+
+def kill_child_processes() -> None:
+    try:
+        import psutil
+
+        kids = psutil.Process().children(recursive=True)
+        for p in kids:
+            try:
+                p.terminate()
+            except psutil.Error:
+                pass
+        _, alive = psutil.wait_procs(kids, timeout=3)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def ensure_ytdlp(say) -> bool:
@@ -72,17 +243,102 @@ def download_file(url: str, dest: Path, say, label: str) -> None:
                 say(f"{label} {done * 100 // total}%")
 
 
+# ---- integrity helpers ------------------------------------------------------ #
+def file_digest(path: Path, algo: str = "sha256") -> str:
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_text(url: str, timeout: int = 20) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(2_000_000).decode("utf-8", "replace")
+
+
+def parse_digest(text: str, algo: str) -> str:
+    n = hashlib.new(algo).digest_size * 2
+    m = re.search(rf"\b[0-9a-fA-F]{{{n}}}\b", text)
+    if not m:
+        raise ValueError(f"no {algo} digest found")
+    return m.group(0).lower()
+
+
+def github_asset_digest(repo: str, tag: str, asset: str) -> tuple[str, str]:
+    """SHA-256 that GitHub itself publishes for a release asset (via the releases API)."""
+    data = json.loads(fetch_text(f"https://api.github.com/repos/{repo}/releases/tags/{tag}"))
+    for a in data.get("assets", []):
+        d = a.get("digest") or ""
+        if a.get("name") == asset and d.startswith("sha256:"):
+            return "sha256", d[7:].lower()
+    raise RuntimeError(f"GitHub publishes no digest for {asset}")
+
+
+def download_verified(url: str, dest: Path, say, label: str, algo: str, expected: str) -> None:
+    """Download to a .part file, verify, then move into place. Never leaves an unverified file."""
+    part = dest.with_name(dest.name + ".part")
+    try:
+        download_file(url, part, say, label)
+        say("Verifying download...")
+        if file_digest(part, algo) != expected.lower():
+            raise RuntimeError(f"{algo} mismatch for {url}")
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def ensure_vendor(say=lambda m: None) -> bool:
+    """Make sure the frontend libraries exist locally. Returns False if any is missing."""
+    VENDOR_DIR.mkdir(parents=True, exist_ok=True)
+    ok = True
+    for name, url in VENDOR.items():
+        dest = VENDOR_DIR / name
+        pin = VENDOR_SHA256.get(name, "").lower()
+        if dest.is_file() and dest.stat().st_size > 1024:
+            if not pin or file_digest(dest) == pin:
+                continue
+            dest.unlink(missing_ok=True)  # local copy doesn't match the pin: re-download
+        part = dest.with_name(name + ".part")
+        try:
+            download_file(url, part, say, f"Downloading {name}")
+            if part.stat().st_size < 1024:
+                raise RuntimeError("download too small")
+            if pin and file_digest(part) != pin:
+                raise RuntimeError("sha256 does not match the pinned value")
+            part.replace(dest)
+        except Exception as e:  # noqa: BLE001
+            part.unlink(missing_ok=True)
+            log.warning("Could not fetch UI asset %s: %s", name, e)
+            ok = False
+    return ok
+
+
+# ---- archives --------------------------------------------------------------- #
+def _safe_members(t: tarfile.TarFile, target: Path):
+    """Yield only regular files/dirs whose resolved path stays inside target."""
+    base = target.resolve()
+    for m in t.getmembers():
+        dest = (base / m.name).resolve()
+        if dest != base and base not in dest.parents:
+            raise RuntimeError(f"Unsafe path in archive: {m.name}")
+        if m.isfile() or m.isdir():  # skip symlinks, hardlinks, devices
+            yield m
+
+
 def extract(archive: Path, target: Path) -> None:
     try:
         if archive.suffix == ".zip":
-            with zipfile.ZipFile(archive) as z:
+            with zipfile.ZipFile(archive) as z:  # zipfile already sanitises paths
                 z.extractall(target)
         else:
             with tarfile.open(archive) as t:
+                members = list(_safe_members(t, target))
                 try:
-                    t.extractall(target, filter="data")
-                except TypeError:
-                    t.extractall(target)
+                    t.extractall(target, members=members, filter="data")
+                except TypeError:  # older Python: members were already validated above
+                    t.extractall(target, members=members)
     finally:
         archive.unlink(missing_ok=True)
 
@@ -116,15 +372,21 @@ def ensure_ffmpeg(say) -> str | None:
 
     system, machine = platform.system(), platform.machine().lower()
     root.mkdir(parents=True, exist_ok=True)
+    # Each source: (url, function returning (algo, expected_hex)). A source whose checksum
+    # can't be obtained or doesn't match is skipped, never installed unverified.
     if system == "Windows":
-        urls = [
-            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        gyan = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+        btbn = "ffmpeg-master-latest-win64-gpl.zip"
+        sources = [
+            (gyan, lambda: ("sha256", parse_digest(fetch_text(gyan + ".sha256"), "sha256"))),
+            (f"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{btbn}",
+             lambda: github_asset_digest("BtbN/FFmpeg-Builds", "latest", btbn)),
         ]
         archive = root / "ffmpeg.zip"
     elif system == "Linux":
         arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
-        urls = [f"https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"]
+        jvs = f"https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
+        sources = [(jvs, lambda: ("md5", parse_digest(fetch_text(jvs + ".md5"), "md5")))]
         archive = root / "ffmpeg.tar.xz"
     elif system == "Darwin" and shutil.which("brew"):
         say("Running: brew install ffmpeg ...")
@@ -134,18 +396,31 @@ def ensure_ffmpeg(say) -> str | None:
     else:
         return None
 
-    for url in urls:
+    for url, get_digest in sources:
         try:
-            download_file(url, archive, say, "Downloading ffmpeg")
+            algo, expected = get_digest()
+            download_verified(url, archive, say, "Downloading ffmpeg", algo, expected)
             break
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            archive.unlink(missing_ok=True)
+            log.warning("ffmpeg source skipped (%s): %s", url, e)
             continue
     else:
         return None
     say("Extracting ffmpeg...")
-    extract(archive, root)
+    try:
+        extract(archive, root)
+    except Exception as e:  # noqa: BLE001
+        log.warning("ffmpeg extraction failed: %s", e)
+        return None
     directory = find_tool_dir(root, "ffmpeg")
     return str(directory) if directory and tool_works(directory, "ffmpeg") else None
+
+
+def aria2_digest() -> tuple[str, str]:
+    if ARIA2_WIN_SHA256:
+        return "sha256", ARIA2_WIN_SHA256
+    return github_asset_digest("aria2/aria2", "release-1.37.0", "aria2-1.37.0-win-64bit-build1.zip")
 
 
 def ensure_aria2(say) -> str | None:
@@ -161,11 +436,13 @@ def ensure_aria2(say) -> str | None:
     root.mkdir(parents=True, exist_ok=True)
     archive = root / "aria2.zip"
     try:
-        download_file(ARIA2_WIN_URL, archive, say, "Downloading aria2c")
+        algo, expected = aria2_digest()
+        download_verified(ARIA2_WIN_URL, archive, say, "Downloading aria2c", algo, expected)
         say("Extracting aria2c...")
         extract(archive, root)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         archive.unlink(missing_ok=True)
+        log.warning("aria2c not installed: %s", e)
         return None
     directory = find_tool_dir(root, "aria2c")
     return str(directory) if directory and tool_works(directory, "aria2c") else None
@@ -197,7 +474,7 @@ class Core:
         self.lock = threading.RLock()
         self.items: list[dict] = []
         self.next_id = 1
-        self.cfg = {"dir": str(DEFAULT_DIR), "container": "mkv", "aria": True, "conn": 16}
+        self.cfg = {**DEFAULT_CFG, **load_config()}
         self.ready = False
         self.setup_msg = "Setting up..."
         self.fatal: str | None = None
@@ -210,6 +487,7 @@ class Core:
         self.total = 0
         self.message = ""
         self.shutdown_cb = None
+        self.worker: threading.Thread | None = None
 
     # ---- setup ---------------------------------------------------------- #
     def say(self, text: str) -> None:
@@ -219,9 +497,11 @@ class Core:
     def setup(self) -> None:
         try:
             if not ensure_ytdlp(self.say):
+                log.error("Could not install yt-dlp")
                 with self.lock:
                     self.fatal = "Could not install yt-dlp. Check your internet connection."
                 return
+            ensure_psutil()
             self.ffmpeg_dir = ensure_ffmpeg(self.say)
             self.aria2_dir = ensure_aria2(self.say)
             for d in (self.ffmpeg_dir, self.aria2_dir):
@@ -241,7 +521,9 @@ class Core:
                     self.cfg["aria"] = False
                 self.ready = True
                 self.setup_msg = "Ready"
+                log.info("Setup complete: %s", self.tools)
         except Exception as e:  # noqa: BLE001
+            log.exception("Setup failed")
             with self.lock:
                 self.fatal = f"Setup failed: {e}"
 
@@ -252,8 +534,8 @@ class Core:
                 "ready": self.ready,
                 "setup_msg": self.setup_msg,
                 "fatal": self.fatal,
-                "tools": self.tools,
-                "cfg": self.cfg,
+                "tools": dict(self.tools),
+                "cfg": dict(self.cfg),
                 "running": self.running,
                 "done": self.done,
                 "total": self.total,
@@ -267,21 +549,25 @@ class Core:
 
     # ---- actions -------------------------------------------------------- #
     def add(self, text: str) -> dict:
-        urls = extract_urls(text)
-        added = 0
+        urls = [u for u in extract_urls(text) if len(u) <= 2048]
+        added, full = 0, False
         with self.lock:
             known = {i["url"] for i in self.items}
             for u in urls:
                 if u in known:
                     continue
+                if len(self.items) >= MAX_QUEUE:
+                    full = True
+                    break
                 known.add(u)
                 self.items.append({"id": self.next_id, "url": u, "title": "", "state": "queued",
-                                   "text": "Queued", "pct": None})
+                                   "text": "Queued", "pct": None, "detail": ""})
                 self.next_id += 1
                 added += 1
-        return {"added": added, "found": len(urls)}
+        return {"added": added, "found": len(urls), "full": full}
 
     def remove(self, ids: list[int]) -> dict:
+        # Waiting items may be removed: the worker skips items that are no longer in the queue.
         with self.lock:
             self.items = [i for i in self.items if not (i["id"] in ids and i["state"] != "running")]
         return {}
@@ -292,18 +578,13 @@ class Core:
         return {}
 
     def set_config(self, data: dict) -> dict:
+        clean = clean_cfg(data)
         with self.lock:
-            if isinstance(data.get("dir"), str) and data["dir"].strip():
-                self.cfg["dir"] = data["dir"].strip()
-            if data.get("container") in ("mkv", "mp4"):
-                self.cfg["container"] = data["container"]
-            if "aria" in data:
-                self.cfg["aria"] = bool(data["aria"]) and bool(self.aria2_dir)
-            if "conn" in data:
-                try:
-                    self.cfg["conn"] = max(1, min(16, int(data["conn"])))
-                except (TypeError, ValueError):
-                    pass
+            if "aria" in clean and self.ready:
+                clean["aria"] = clean["aria"] and bool(self.aria2_dir)
+            self.cfg.update(clean)
+            snapshot = dict(self.cfg)
+        save_config(snapshot)
         return {}
 
     def open_folder(self) -> dict:
@@ -330,6 +611,8 @@ class Core:
         if out:
             with self.lock:
                 self.cfg["dir"] = os.path.normpath(out)
+                snapshot = dict(self.cfg)
+            save_config(snapshot)
         return {}
 
     def start(self) -> dict:
@@ -344,110 +627,162 @@ class Core:
             cfg = dict(self.cfg)
             cfg["aria"] = bool(cfg["aria"] and self.aria2_dir)
             for i in pending:
-                i.update(state="waiting", text="Waiting", pct=None)
+                i.update(state="waiting", text="Waiting", pct=None, detail="")
             self.running = True
             self.done, self.total, self.message = 0, len(pending), ""
             self.cancel.clear()
-        threading.Thread(target=self._work, args=(pending, cfg), daemon=True).start()
+        t = threading.Thread(target=self._work, args=(pending, cfg), daemon=True)
+        self.worker = t
+        t.start()
         return {}
 
     def stop(self) -> dict:
         self.cancel.set()
         with self.lock:
-            if self.running:
+            running = self.running
+            if running:
                 self.message = "Stopping..."
+        if running:
+            def killer() -> None:
+                for _ in range(6):  # repeat in case a child process spawns mid-stop
+                    kill_child_processes()
+                    time.sleep(0.5)
+                    if not self.running:
+                        break
+
+            threading.Thread(target=killer, daemon=True).start()
         return {}
 
-    def _work(self, pending: list[dict], cfg: dict) -> None:
-        import yt_dlp
+    def _ydl_opts(self, item: dict, out_dir: Path, cfg: dict, use_aria: bool) -> dict:
         from yt_dlp.utils import DownloadCancelled
 
-        out_dir = Path(cfg["dir"]).expanduser()
+        def hook(d: dict) -> None:
+            if self.cancel.is_set():
+                raise DownloadCancelled()
+            title = (d.get("info_dict") or {}).get("title")
+            fields: dict = {}
+            if title:
+                fields["title"] = title
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                if total:
+                    pct = (d.get("downloaded_bytes") or 0) * 100 / total
+                    spd = d.get("speed")
+                    fields.update(pct=round(pct, 1),
+                                  text=f"{pct:.0f}%" + (f" · {fmt_bytes(spd)}/s" if spd else ""))
+                else:
+                    fields.update(pct=None, text="Downloading...")
+            elif d.get("status") == "finished":
+                fields.update(pct=100, text="Processing...")
+            self._set(item, **fields)
+
+        opts = {
+            "outtmpl": str(out_dir / "%(title)s [%(id)s].%(ext)s"),
+            "noplaylist": True,  # video+playlist links: only the video; pure playlist links still expand
+            "retries": 10,
+            "fragment_retries": 10,
+            "concurrent_fragment_downloads": 4,
+            "windowsfilenames": os.name == "nt",
+            "logger": YtdlLogger(),
+            "noprogress": True,
+            "progress_hooks": [hook],
+        }
+        if self.ffmpeg_dir:
+            opts["format"] = "bestvideo*+bestaudio/best"
+            opts["merge_output_format"] = cfg["container"]
+            opts["ffmpeg_location"] = self.ffmpeg_dir
+        else:
+            opts["format"] = "best"  # single pre-merged file, no ffmpeg needed
+        if use_aria:
+            n = cfg["conn"]
+            opts["external_downloader"] = {"default": "aria2c"}
+            opts["external_downloader_args"] = {
+                "aria2c": [f"-x{n}", f"-s{n}", "-k1M", "--file-allocation=none",
+                           "--summary-interval=0", "--console-log-level=error"]
+            }
+        return opts
+
+    def _work(self, pending: list[dict], cfg: dict) -> None:
+        aria_ok = bool(cfg["aria"])  # switched off for the rest of the batch if aria2c misbehaves
+        aria_dropped = False
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
+            import yt_dlp
+            from yt_dlp.utils import DownloadCancelled
+
+            out_dir = Path(cfg["dir"]).expanduser()
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.error("Cannot create %s: %s", out_dir, e)
+                with self.lock:
+                    for i in pending:
+                        i.update(state="failed", text=f"Cannot create folder: {e}"[:200], detail=str(e))
+                return
+
+            for item in pending:
+                if self.cancel.is_set():
+                    break
+                with self.lock:
+                    if not any(i is item for i in self.items):  # removed while waiting
+                        self.done += 1
+                        continue
+                self._set(item, state="running", text="Starting...", pct=None, detail="")
+                log.info("Downloading %s", item["url"])
+                outcome = "failed"
+                attempts = [True, False] if aria_ok else [False]
+                for use_aria in attempts:
+                    opts = self._ydl_opts(item, out_dir, cfg, use_aria)
+                    if not use_aria and len(attempts) == 2:
+                        opts["continuedl"] = False  # don't resume a file aria2c left half-written
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            info = ydl.extract_info(item["url"], download=True)
+                        self._set(item, state="done", text="Done", pct=100, detail="",
+                                  title=(info or {}).get("title") or item["title"])
+                        log.info("Finished %s", item["url"])
+                        outcome = "done"
+                        break
+                    except DownloadCancelled:
+                        outcome = "cancelled"
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        if self.cancel.is_set():  # Stop killed aria2c/ffmpeg: not a real failure
+                            outcome = "cancelled"
+                            break
+                        raw = ANSI_RE.sub("", str(e)).replace("ERROR: ", "").strip()
+                        category, friendly = classify_error(raw)
+                        log.error("Download failed [%s, aria2c=%s] %s: %s", category, use_aria, item["url"], raw)
+                        log.debug("Traceback", exc_info=True)
+                        if use_aria and category not in DEFINITIVE_ERRORS:
+                            aria_ok, aria_dropped = False, True
+                            log.warning("aria2c failed; retrying %s with the standard downloader", item["url"])
+                            self._set(item, text="aria2c failed - retrying...", pct=None)
+                            continue
+                        self._set(item, state="failed", text=friendly, detail=raw[:500], pct=None)
+                        outcome = "failed"
+                        break
+                if outcome == "cancelled":
+                    self._set(item, state="queued", text="Cancelled", pct=None)
+                    break
+                with self.lock:
+                    self.done += 1
+        except Exception as e:  # noqa: BLE001  (e.g. import failure)
+            log.exception("Worker crashed")
             with self.lock:
                 for i in pending:
-                    i.update(state="failed", text=f"Cannot create folder: {e}")
-                self.running = False
-            return
-
-        class Quiet:
-            def debug(self, m): pass
-            def info(self, m): pass
-            def warning(self, m): pass
-            def error(self, m): pass
-
-        for item in pending:
-            if self.cancel.is_set():
-                break
-            self._set(item, state="running", text="Starting...", pct=None)
-
-            def hook(d: dict, item=item) -> None:
-                if self.cancel.is_set():
-                    raise DownloadCancelled()
-                title = (d.get("info_dict") or {}).get("title")
-                fields: dict = {}
-                if title:
-                    fields["title"] = title
-                if d.get("status") == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate")
-                    if total:
-                        pct = (d.get("downloaded_bytes") or 0) * 100 / total
-                        spd = d.get("speed")
-                        fields.update(pct=round(pct, 1),
-                                      text=f"{pct:.0f}%" + (f" · {fmt_bytes(spd)}/s" if spd else ""))
-                    else:
-                        fields.update(pct=None, text="Downloading...")
-                elif d.get("status") == "finished":
-                    fields.update(pct=100, text="Processing...")
-                self._set(item, **fields)
-
-            opts = {
-                "format": "bestvideo*+bestaudio/best",
-                "merge_output_format": cfg["container"],
-                "outtmpl": str(out_dir / "%(title)s [%(id)s].%(ext)s"),
-                "noplaylist": True,  # video+playlist links: only the video; pure playlist links still expand
-                "retries": 10,
-                "fragment_retries": 10,
-                "concurrent_fragment_downloads": 4,
-                "windowsfilenames": os.name == "nt",
-                "logger": Quiet(),
-                "noprogress": True,
-                "progress_hooks": [hook],
-            }
-            if self.ffmpeg_dir:
-                opts["ffmpeg_location"] = self.ffmpeg_dir
-            if cfg["aria"]:
-                n = cfg["conn"]
-                opts["external_downloader"] = {"default": "aria2c"}
-                opts["external_downloader_args"] = {
-                    "aria2c": [f"-x{n}", f"-s{n}", "-k1M", "--file-allocation=none",
-                               "--summary-interval=0", "--console-log-level=error"]
-                }
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(item["url"], download=True)
-                self._set(item, state="done", text="Done", pct=100,
-                          title=(info or {}).get("title") or item["title"])
-            except DownloadCancelled:
-                self._set(item, state="queued", text="Cancelled", pct=None)
-                break
-            except Exception as e:  # noqa: BLE001
-                msg = ANSI_RE.sub("", str(e)).replace("ERROR: ", "").strip().splitlines()
-                self._set(item, state="failed", text=(msg[0] if msg else "Failed")[:200], pct=None)
+                    if i["state"] in ("waiting", "running"):
+                        i.update(state="failed", text=f"Worker error: {e}"[:200], detail=str(e)[:500], pct=None)
+        finally:
             with self.lock:
-                self.done += 1
-
-        with self.lock:
-            for i in pending:
-                if i["state"] == "waiting":
-                    i.update(state="queued", text="Queued", pct=None)
-            failed = sum(1 for i in self.items if i["state"] == "failed")
-            self.message = ("Stopped." if self.cancel.is_set() else "Finished.") + (
-                f" {failed} failed - kept in the queue for retry." if failed else "")
-            self.running = False
-
+                for i in pending:
+                    if i["state"] in ("waiting", "running"):
+                        i.update(state="queued", text="Queued", pct=None)
+                failed = sum(1 for i in pending if i["state"] == "failed")
+                self.message = ("Stopped." if self.cancel.is_set() else "Finished.") + (
+                    f" {failed} failed - kept in the queue for retry." if failed else "") + (
+                    " aria2c had errors, so the standard downloader was used." if aria_dropped else "")
+                self.running = False
+            log.info("Batch ended: %s", self.message)
 
 CORE = Core()
 
@@ -457,6 +792,7 @@ CORE = Core()
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
     server_version = "ytdl-web"
+    timeout = 30  # seconds a client may stall while sending a request
 
     def log_message(self, *args) -> None:  # silence request logging
         pass
@@ -464,11 +800,27 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _token_ok(self) -> bool:
+        return secrets.compare_digest(self.headers.get("X-Token") or "", TOKEN)
+
+    def _send(self, code: int, body: bytes, ctype: str, nonce: str | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if nonce:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; "
+                f"script-src 'self' 'nonce-{nonce}'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            )
         self.end_headers()
         self.wfile.write(body)
 
@@ -480,27 +832,55 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, b"forbidden", "text/plain")
         path = urlparse(self.path).path
         if path == "/":
-            return self._send(200, PAGE.replace("__TOKEN__", TOKEN).encode(), "text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(16)
+            page = PAGE.replace("__TOKEN__", TOKEN).replace("__NONCE__", nonce)
+            return self._send(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
+        if path.startswith("/vendor/"):
+            name = path[len("/vendor/"):]
+            f = VENDOR_DIR / name
+            if name in VENDOR and f.is_file():
+                return self._send(200, f.read_bytes(), "application/javascript; charset=utf-8")
+            return self._send(404, b"not found", "text/plain")
         if path == "/api/state":
-            if self.headers.get("X-Token") != TOKEN:
+            if not self._token_ok():
                 return self._json({"error": "bad token"}, 403)
             return self._json(CORE.snapshot())
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._host_ok() or self.headers.get("X-Token") != TOKEN:
+        if not self._host_ok() or not self._token_ok():
             return self._json({"error": "forbidden"}, 403)
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host", ""):
+            return self._json({"error": "forbidden"}, 403)
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self._json({"error": "unsupported content type"}, 415)
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            data = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, json.JSONDecodeError):
+        except ValueError:
             return self._json({"error": "bad request"}, 400)
+        if length < 0 or length > MAX_BODY:
+            return self._json({"error": "request too large"}, 413)
+        try:
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, OSError):  # includes JSONDecodeError / UnicodeDecodeError / timeouts
+            return self._json({"error": "bad request"}, 400)
+        if not isinstance(data, dict):
+            return self._json({"error": "bad request"}, 400)
+
         action = urlparse(self.path).path.removeprefix("/api/")
         try:
             if action == "add":
-                res = CORE.add(str(data.get("text", "")))
+                text = data.get("text", "")
+                if not isinstance(text, str) or len(text) > MAX_TEXT:
+                    return self._json({"error": "bad request"}, 400)
+                res = CORE.add(text)
             elif action == "remove":
-                res = CORE.remove([int(i) for i in data.get("ids", [])])
+                ids = data.get("ids")
+                if not (isinstance(ids, list) and len(ids) <= 1000 and all(type(i) is int for i in ids)):
+                    return self._json({"error": "bad request"}, 400)
+                res = CORE.remove(ids)
             elif action == "clear_done":
                 res = CORE.clear_done()
             elif action == "config":
@@ -514,6 +894,7 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "stop":
                 res = CORE.stop()
             elif action == "quit":
+                CORE.cancel.set()
                 self._json({})
                 threading.Thread(target=CORE.shutdown_cb, daemon=True).start()
                 return
@@ -530,19 +911,16 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Batchy</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com/3.4.17"></script>
-<script>
-  tailwind.config = {
+<script src="/vendor/tailwind.js"></script>
+<script nonce="__NONCE__">
+  if (window.tailwind) tailwind.config = {
     theme: { extend: { fontFamily: {
       sans: ['Inter', 'ui-sans-serif', 'system-ui', 'Segoe UI', 'sans-serif'],
       mono: ['JetBrains Mono', 'ui-monospace', 'Consolas', 'monospace']
     } } }
   };
 </script>
-<script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+<script src="/vendor/lucide.js"></script>
 <style>
   html { color-scheme: dark; -webkit-text-size-adjust: 100%; }
   body { overflow: hidden; }
@@ -670,13 +1048,14 @@ PAGE = r"""<!doctype html>
 
 <div id="toast" class="pointer-events-none fixed bottom-6 left-1/2 z-40 w-max max-w-[90vw] -translate-x-1/2 translate-y-3 rounded-xl bg-zinc-800 px-4 py-2 text-xs text-zinc-100 opacity-0 shadow-xl ring-1 ring-zinc-700 transition duration-200"></div>
 
-<script>
+<script nonce="__NONCE__">
 const TOKEN = "__TOKEN__";
 const $ = s => document.querySelector(s);
 const ICON = {queued:"clock", waiting:"clock", running:"loader-circle", done:"check", failed:"circle-alert"};
 const TONE = {queued:"text-zinc-500", waiting:"text-zinc-500", running:"text-indigo-400", done:"text-emerald-400", failed:"text-red-400"};
 
-function icon(el, name, cls, size){ el.innerHTML = '<i data-lucide="'+name+'" class="'+(size||"h-4 w-4")+' '+(cls||"")+'"></i>'; lucide.createIcons(); }
+function icons(){ if(window.lucide) window.lucide.createIcons(); }
+function icon(el, name, cls, size){ el.innerHTML = '<i data-lucide="'+name+'" class="'+(size||"h-4 w-4")+' '+(cls||"")+'"></i>'; icons(); }
 function h(tag, cls, text){ const e=document.createElement(tag); if(cls) e.className=cls; if(text!==undefined) e.textContent=text; return e; }
 
 let toastTimer;
@@ -755,7 +1134,7 @@ function render(s){
     e.title.textContent = it.title || it.url;
     e.status.className = "max-w-[60%] shrink-0 truncate font-mono "+TONE[st];
     e.status.textContent = st==="queued" ? "Queued" : it.text;
-    e.status.title = it.text;
+    e.status.title = it.detail || it.text;
     e.url.textContent = it.title ? "· "+it.url : "";
     e.x.disabled = st==="running";
     const showBar = st==="running";
@@ -771,7 +1150,11 @@ function render(s){
   $("#start").disabled = !s.ready || s.running || !!s.fatal;
   $("#stop").disabled = !s.running;
   $("#overall").style.width = (s.total ? Math.round(s.done*100/s.total) : 0)+"%";
-  $("#msg").textContent = s.running ? "Downloading "+Math.min(s.done+1,s.total)+" of "+s.total+"…" : s.message;
+  const warn = [];
+  if(s.ready && !s.tools.ffmpeg) warn.push("FFmpeg missing: using single-file formats (may be lower quality).");
+  if(s.ready && !s.tools.aria2) warn.push("aria2c not installed: using the standard downloader.");
+  if(s.ready && !s.tools.js) warn.push("No JavaScript runtime (Deno/Node): some YouTube videos may fail.");
+  $("#msg").textContent = s.running ? "Downloading "+Math.min(s.done+1,s.total)+" of "+s.total+"…" : (s.message || warn.join(" "));
 }
 
 async function poll(){
@@ -785,6 +1168,7 @@ async function addLinks(){
   const r=await act("add",{text:$("#links").value});
   if(r.error) return;
   if(r.found===0) toast("No links found in that text");
+  else if(r.full) toast("Queue limit reached (500) - "+r.added+" added");
   else { toast(r.added ? "Added "+r.added+" link"+(r.added>1?"s":"") : "Already in the queue"); $("#links").value=""; }
 }
 $("#add").onclick=addLinks;
@@ -814,12 +1198,12 @@ $("#conn").addEventListener("input",()=>{ $("#connv").textContent=$("#conn").val
 $("#conn").addEventListener("change",()=>{ cfg.conn=+$("#conn").value; pushCfg(); });
 document.querySelectorAll("#seg button").forEach(b=>b.onclick=()=>{ cfg.container=b.dataset.v; pushCfg(); if(last) render(last); });
 $("#quit").onclick=async()=>{
-  if(!confirm("Stop the downloader server?")) return;
+  if(!confirm(last && last.running ? "A download is running. Quit and cancel it?" : "Stop the downloader server?")) return;
   await api("/api/quit",{});
   document.body.innerHTML='<div class="grid h-screen place-items-center text-sm text-zinc-500">Server stopped. You can close this tab.</div>';
 };
 
-lucide.createIcons();
+icons();
 poll();
 </script>
 </body>
@@ -828,6 +1212,8 @@ poll();
 
 
 def main() -> None:
+    setup_logging()
+    log.info("Batchy starting (log: %s)", LOG_FILE)
     server = None
     for port in list(range(8765, 8785)) + [0]:
         try:
@@ -840,17 +1226,45 @@ def main() -> None:
     CORE.shutdown_cb = server.shutdown
     url = f"http://127.0.0.1:{server.server_address[1]}/"
 
+    # UI libraries must exist locally before the browser opens (first run downloads them).
+    print("Preparing UI assets...")
+    if not ensure_vendor():
+        log.warning("Some UI assets are missing (offline?). The page will be unstyled until they download.")
+
     threading.Thread(target=CORE.setup, daemon=True).start()
     print(f"Batchy running at {url}")
     print("Close this window or press Ctrl+C to stop.")
+    print(f"Log file: {LOG_FILE}")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    def _graceful(signum, frame):  # SIGTERM / Windows SIGBREAK -> same path as Ctrl+C
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _graceful)
+            except (ValueError, OSError):
+                pass
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        log.info("Shutting down")
         CORE.cancel.set()
+        worker = CORE.worker
+        if worker and worker.is_alive():
+            print("Stopping the active download...")
+            for _ in range(8):  # give the worker a few seconds to wind down cleanly
+                kill_child_processes()
+                worker.join(timeout=1)
+                if not worker.is_alive():
+                    break
+        kill_child_processes()
         server.server_close()
+        logging.shutdown()
         print("Bye!")
 
 
