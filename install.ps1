@@ -125,6 +125,19 @@ function Invoke-YtdlMenu {
         }
     }
 
+    # ---- 2b. aria2c (fast downloads) via winget, which checks the package hash itself ----
+    if (-not (Get-Command aria2c -ErrorAction SilentlyContinue) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Host "Installing aria2c (fast downloads)..." -ForegroundColor Cyan
+        Run-Native "winget" @("install", "-e", "--id", "aria2.aria2", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements") | Out-Null
+        Refresh-Path
+        $links = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"   # where winget puts portable-app shims
+        if (-not (Get-Command aria2c -ErrorAction SilentlyContinue) -and (Test-Path $links)) { $env:Path += ";$links" }
+        if (-not (Get-Command aria2c -ErrorAction SilentlyContinue)) {
+            Write-Host "aria2c could not be installed - Batchy will use the standard downloader. Details: $LogFile" -ForegroundColor Yellow
+        }
+    }
+
     # ---- 3. Virtual environment + yt-dlp ------------------------------------
     $venvPy = Join-Path $Venv "Scripts\python.exe"
     if (-not (Test-Path $venvPy)) {
